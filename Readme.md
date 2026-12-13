@@ -83,16 +83,54 @@ docker build -t agentic-devops-app:local ./application
 docker run --rm -p 8080:8080 agentic-devops-app:local
 ```
 
-For EKS, push the image to the ECR repository created by Terraform, replace the sample image in
-`kubernetes/deployment.yaml` with its ECR URL and tag, then apply the manifests:
+## GitHub Actions CI/CD
 
-```bash
-kubectl apply -f kubernetes/deployment.yaml -f kubernetes/service.yaml
-kubectl port-forward service/agentic-devops-app 8080:80
-```
+Pull requests targeting `main` and pushes to `main` run Maven verification and build and smoke-test the Docker image. To release, manually run **Application CI/CD** from the Actions tab with `main` selected. That run checks the application, publishes the verified image to ECR, deploys its digest to EKS, and waits for the rollout.
 
-The service is internal (`ClusterIP`); use port-forwarding for a quick check, or add an ingress/load balancer for external access.
-The deployment includes readiness and liveness probes so Kubernetes only routes traffic to healthy application pods.
+**Terraform CI** runs on pull requests targeting `main`, pushes to `main`, and manual runs. It checks formatting and validates the Terraform configuration with the backend disabled. For example, if a pull request renames a VPC module output but leaves an EKS reference to the old name, validation flags the broken reference. Plans and infrastructure changes are run separately with access to the AWS account and Terraform state.
+
+### Connect the existing AWS environment
+
+1. In GitHub, create an environment named `dev` and allow deployments from the `main` branch only. Configure these Actions variables using names from the live infrastructure. Terraform outputs `eks_cluster_name` and `ecr_repository_urls` identify the cluster and repositories if the original Terraform state is available.
+
+   | Scope | Variable | Value |
+   | --- | --- | --- |
+   | Repository | `AWS_REGION` | AWS region for ECR and EKS, such as `us-east-1` |
+   | Repository | `ECR_REPOSITORY` | ECR repository name, such as `agentic-devops/application` |
+   | Repository | `AWS_ECR_ROLE_ARN` | IAM role ARN for publishing images |
+   | `dev` environment | `AWS_EKS_ROLE_ARN` | IAM role ARN for deployment |
+   | `dev` environment | `EKS_CLUSTER_NAME` | Existing EKS cluster name |
+   | `dev` environment | `KUBE_NAMESPACE` | Existing namespace for the application. Use its current namespace if already deployed. |
+
+2. In AWS IAM, reuse or create the [GitHub Actions OIDC provider](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws) at `https://token.actions.githubusercontent.com` with audience `sts.amazonaws.com`. For both roles, allow `sts:AssumeRoleWithWebIdentity` from that provider and check the audience and subject using `StringEquals`. For GitHub's standard repository subject format, use these subjects (match repository capitalization and adapt to any custom or immutable subject format configured on GitHub).
+
+   | IAM role | OIDC subject | IAM permissions |
+   | --- | --- | --- |
+   | ECR publisher | `repo:yuvanedvin/Agentic-DevOps:ref:refs/heads/main` | `ecr:GetAuthorizationToken` on `*`. On the ECR repository ARN grant `ecr:DescribeRepositories`, `ecr:DescribeImages`, `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, and `ecr:PutImage`. |
+   | EKS deployer | `repo:yuvanedvin/Agentic-DevOps:environment:dev` | `eks:DescribeCluster` on the target cluster ARN. |
+
+3. Create the application namespace if needed. Give the deployer an EKS access entry scoped to the application namespace with `AmazonEKSEditPolicy`. The cluster must use `API` or `API_AND_CONFIG_MAP` authentication. Run these commands with administrator credentials, substituting your configured values.
+
+   ```bash
+   aws eks create-access-entry --region "$AWS_REGION" --cluster-name "$EKS_CLUSTER_NAME" \
+     --principal-arn "$AWS_EKS_ROLE_ARN" --type STANDARD
+   aws eks associate-access-policy --region "$AWS_REGION" --cluster-name "$EKS_CLUSTER_NAME" \
+     --principal-arn "$AWS_EKS_ROLE_ARN" \
+     --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSEditPolicy \
+     --access-scope "type=namespace,namespaces=$KUBE_NAMESPACE"
+   ```
+
+   If the role already has an access entry, reuse it. See [EKS namespace access](https://docs.aws.amazon.com/eks/latest/userguide/access-policies.html).
+
+4. Register a dedicated, preferably ephemeral, Linux self-hosted runner with the `eks-deploy` label. Give it AWS CLI v2, a `kubectl` version compatible with the cluster, outbound HTTPS to GitHub and AWS APIs, and TCP 443 access to the [private EKS API endpoint](https://docs.aws.amazon.com/eks/latest/userguide/cluster-endpoint.html). Use a runner isolated from untrusted jobs. For a public repository, use a runner group restricted to the trusted deployment workflow on `main` if available, or an isolated, ephemeral runner provisioned for trusted deployment jobs only.
+
+5. In **Actions → Application CI/CD**, select **Run workflow**, choose `main`, and start the run. Confirm the rollout completes. The service is internal (`ClusterIP`). From a machine with cluster access, verify the endpoint with:
+
+   ```bash
+   kubectl -n "$KUBE_NAMESPACE" port-forward service/agentic-devops-app 8080:80
+   # In a second terminal:
+   curl --fail 'http://localhost:8080/api/hello?name=AWS'
+   ```
 
 ### AWS DevOps Agent in this setup
 
@@ -100,5 +138,4 @@ AWS DevOps Agent is an operational and release-readiness assistant, not a compon
 Connect it to the AWS environment and the team's source repository, CI/CD system, and observability tools. It can use deployment
 context and telemetry (for example, CloudWatch logs, metrics, and alarms) to investigate incidents, correlate failures with releases,
 and recommend mitigations or resilience improvements. Its release-management capabilities can review changes and test them in a
-configured verification environment. The application deployment workflow still needs to be implemented; once configured, GitHub
-Actions can build, publish, and deploy the image while the agent adds analysis and operational support around that workflow.
+configured verification environment. GitHub Actions builds, publishes, and deploys the application once the AWS connection is configured. AWS DevOps Agent can use those releases as operational context.

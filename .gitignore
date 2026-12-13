@@ -30,6 +30,10 @@ terraform.rc
 # Terrraform lock files
 .terraform.lock.hcl
 
+# Terraform plan output files
+*.tfplan
+tfplan
+
 # Environment variables and secrets
 .env
 .env.*
