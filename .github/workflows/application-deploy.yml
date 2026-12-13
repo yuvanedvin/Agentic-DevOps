@@ -1,0 +1,133 @@
+name: Application CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: application-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Verify application and container
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: application/pom.xml
+      - name: Maven verify
+        run: mvn -B -ntp -f application/pom.xml verify
+      - name: Build and smoke-test container
+        run: |
+          docker build --tag agentic-devops-app:ci ./application
+          container=$(docker run --detach --publish 127.0.0.1:8080:8080 agentic-devops-app:ci)
+          trap 'docker logs "$container"; docker rm --force "$container"' EXIT
+          curl --fail --silent --show-error --retry 20 --retry-connrefused \
+            --retry-delay 2 --max-time 5 http://127.0.0.1:8080/actuator/health/readiness
+          curl --fail --silent --show-error http://127.0.0.1:8080/api/hello
+      - name: Package verified image
+        if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+        run: docker save agentic-devops-app:ci | gzip > application-image.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+        with:
+          name: application-image
+          path: application-image.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    name: Publish image to ECR
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    env:
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: application-image
+      - name: Load verified image
+        run: docker load --input application-image.tar.gz
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ECR_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Push immutable image
+        id: push
+        run: |
+          : "${ECR_REPOSITORY:?Set the ECR_REPOSITORY repository variable}"
+          registry=$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" \
+            --query 'repositories[0].repositoryUri' --output text)
+          host=${registry%%/*}
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$host"
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker tag agentic-devops-app:ci "$registry:$tag"
+          docker push "$registry:$tag"
+          digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+            --image-ids "imageTag=$tag" --query 'imageDetails[0].imageDigest' --output text)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "image=$registry@$digest" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy to EKS
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    needs: publish
+    runs-on: [self-hosted, linux, eks-deploy]
+    environment: dev
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+      KUBE_NAMESPACE: ${{ vars.KUBE_NAMESPACE }}
+      IMAGE: ${{ needs.publish.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_EKS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Apply manifests and check rollout
+        run: |
+          : "${EKS_CLUSTER_NAME:?Set the EKS_CLUSTER_NAME variable}"
+          : "${KUBE_NAMESPACE:?Set the KUBE_NAMESPACE variable}"
+          : "${IMAGE:?Missing published image}"
+          workdir=$(mktemp -d)
+          trap 'rm -rf "$workdir"' EXIT
+          export KUBECONFIG="$workdir/kubeconfig"
+          aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME"
+          kubectl set image --local -f kubernetes/deployment.yaml "app=$IMAGE" \
+            -o yaml > "$workdir/deployment.yaml"
+          kubectl -n "$KUBE_NAMESPACE" apply --server-side --field-manager=agentic-devops-ci \
+            -f "$workdir/deployment.yaml" -f kubernetes/service.yaml
+          kubectl -n "$KUBE_NAMESPACE" rollout status deployment/agentic-devops-app --timeout=5m
