@@ -51,8 +51,10 @@ jobs:
           docker build --tag agentic-devops-app:ci ./application
           container=$(docker run --detach --publish 127.0.0.1:8080:8080 agentic-devops-app:ci)
           trap 'docker logs "$container"; docker rm --force "$container"' EXIT
-          curl --fail --silent --show-error --retry 20 --retry-connrefused \
-            --retry-delay 2 --max-time 5 http://127.0.0.1:8080/actuator/health/readiness
+          echo "Waiting for Spring Boot readiness"
+          curl --fail --silent --show-error --retry 60 --retry-all-errors \
+            --retry-delay 2 --retry-max-time 120 --max-time 5 \
+            http://127.0.0.1:8080/actuator/health/readiness
           curl --fail --silent --show-error http://127.0.0.1:8080/api/hello
       - name: Package verified image
         if: github.ref == 'refs/heads/main' && (inputs.stage == 'publish' || inputs.stage == 'deploy')
