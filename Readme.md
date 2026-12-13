@@ -85,9 +85,18 @@ docker run --rm -p 8080:8080 agentic-devops-app:local
 
 ## GitHub Actions CI/CD
 
-Pull requests targeting `main` and pushes to `main` run Maven verification and build and smoke-test the Docker image. To release, manually run **Application CI/CD** from the Actions tab with `main` selected. That run checks the application, publishes the verified image to ECR, deploys its digest to EKS, and waits for the rollout.
+Both workflows start manually from **Actions → select a workflow → Run workflow**. Select a branch and a stage before starting the run.
 
-**Terraform CI** runs on pull requests targeting `main`, pushes to `main`, and manual runs. It checks formatting and validates the Terraform configuration with the backend disabled. For example, if a pull request renames a VPC module output but leaves an EKS reference to the old name, validation flags the broken reference. Plans and infrastructure changes are run separately with access to the AWS account and Terraform state.
+| Workflow | Stage | What runs |
+| --- | --- | --- |
+| Application CI/CD | `verify` (default) | Maven verification, container build, and smoke tests |
+| Application CI/CD | `publish` | Verification and publishing the verified image to ECR. Requires `main`. |
+| Application CI/CD | `deploy` | Verification, publishing, and deploying the image digest to EKS. Requires `main`. |
+| Terraform CI | `all` (default) | Formatting and configuration validation |
+| Terraform CI | `format` | Formatting only |
+| Terraform CI | `validate` | Provider initialization with the backend disabled, then configuration validation |
+
+Terraform validation catches configuration errors, such as a reference to a renamed module output. Plans and infrastructure changes are run separately with access to the AWS account and Terraform state.
 
 ### Connect the existing AWS environment
 
@@ -124,7 +133,7 @@ Pull requests targeting `main` and pushes to `main` run Maven verification and b
 
 4. Register a dedicated, preferably ephemeral, Linux self-hosted runner with the `eks-deploy` label. Give it AWS CLI v2, a `kubectl` version compatible with the cluster, outbound HTTPS to GitHub and AWS APIs, and TCP 443 access to the [private EKS API endpoint](https://docs.aws.amazon.com/eks/latest/userguide/cluster-endpoint.html). Use a runner isolated from untrusted jobs. For a public repository, use a runner group restricted to the trusted deployment workflow on `main` if available, or an isolated, ephemeral runner provisioned for trusted deployment jobs only.
 
-5. In **Actions → Application CI/CD**, select **Run workflow**, choose `main`, and start the run. Confirm the rollout completes. The service is internal (`ClusterIP`). From a machine with cluster access, verify the endpoint with:
+5. In **Actions → Application CI/CD**, select **Run workflow**, choose `main` and the `deploy` stage, then start the run. Confirm the rollout completes. The service is internal (`ClusterIP`). From a machine with cluster access, verify the endpoint with:
 
    ```bash
    kubectl -n "$KUBE_NAMESPACE" port-forward service/agentic-devops-app 8080:80

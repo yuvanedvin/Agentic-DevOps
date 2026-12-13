@@ -1,11 +1,17 @@
 name: Terraform CI
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      stage:
+        description: "Terraform checks to run"
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - format
+          - validate
 
 permissions:
   contents: read
@@ -26,6 +32,11 @@ jobs:
         with:
           terraform_version: '1.10.5'
           terraform_wrapper: false
-      - run: terraform fmt -check -recursive
-      - run: terraform init -backend=false -input=false
-      - run: terraform validate -no-color
+      - name: Check formatting
+        if: inputs.stage == 'all' || inputs.stage == 'format'
+        run: terraform fmt -check -recursive
+      - name: Validate configuration
+        if: inputs.stage == 'all' || inputs.stage == 'validate'
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate -no-color

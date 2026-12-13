@@ -1,11 +1,17 @@
 name: Application CI/CD
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      stage:
+        description: "Final stage to run (includes prerequisites)"
+        type: choice
+        required: true
+        default: verify
+        options:
+          - verify
+          - publish
+          - deploy
 
 permissions:
   contents: read
@@ -15,7 +21,7 @@ defaults:
     shell: bash
 
 concurrency:
-  group: application-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: application-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -24,6 +30,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Check release branch
+        if: inputs.stage != 'verify' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Select main to publish or deploy."
+          exit 1
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -44,10 +55,10 @@ jobs:
             --retry-delay 2 --max-time 5 http://127.0.0.1:8080/actuator/health/readiness
           curl --fail --silent --show-error http://127.0.0.1:8080/api/hello
       - name: Package verified image
-        if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+        if: github.ref == 'refs/heads/main' && (inputs.stage == 'publish' || inputs.stage == 'deploy')
         run: docker save agentic-devops-app:ci | gzip > application-image.tar.gz
       - uses: actions/upload-artifact@v7
-        if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+        if: github.ref == 'refs/heads/main' && (inputs.stage == 'publish' || inputs.stage == 'deploy')
         with:
           name: application-image
           path: application-image.tar.gz
@@ -58,7 +69,7 @@ jobs:
 
   publish:
     name: Publish image to ECR
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && (inputs.stage == 'publish' || inputs.stage == 'deploy')
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -97,7 +108,7 @@ jobs:
 
   deploy:
     name: Deploy to EKS
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && inputs.stage == 'deploy'
     needs: publish
     runs-on: [self-hosted, linux, eks-deploy]
     environment: dev
