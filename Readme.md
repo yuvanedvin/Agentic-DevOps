@@ -95,8 +95,27 @@ Both workflows start manually from **Actions → select a workflow → Run workf
 | Terraform CI | `all` (default) | Formatting and configuration validation |
 | Terraform CI | `format` | Formatting only |
 | Terraform CI | `validate` | Provider initialization with the backend disabled, then configuration validation |
+| Terraform CI | `plan` | Preview dev changes on `main`. |
+| Terraform CI | `apply` | Plan on `main`, then apply after `infra-dev` approval. |
+| Terraform CI | `destroy` | Plan deletion of all dev resources on `main`, then execute after `infra-dev` approval. |
 
-Terraform validation catches configuration errors, such as a reference to a renamed module output. Plans and infrastructure changes are run separately with access to the AWS account and Terraform state.
+### Destroy dev infrastructure
+
+In **Terraform CI → Run workflow**, select `main` and `destroy`, then enter `DESTROY dev` in the confirmation field. Leave it blank for other stages. Review the deletion list before approving. Reject the deployment to stop after planning. The approved job runs `terraform apply` on the verified saved `terraform plan -destroy` output using the apply role, which needs delete permissions.
+
+This targets resources tracked in `dev/terraform.tfstate`. The separately managed state bucket and GitHub IAM roles remain. Destroy permanently deletes ECR images and detaches managed policies from the stack’s IAM roles. These settings also apply when Terraform replaces those resources. EKS deletion protection is disabled. AWS schedules KMS key deletion with the configured 30-day window.
+
+**Existing deployments:** Run and review a normal `apply` once before the first destroy so Terraform records the new deletion settings in state. A destroy plan alone does not apply configuration updates. Check for unrelated changes before approving. AWS dependencies outside this state, such as load balancers using the VPC, can still block deletion.
+
+### Terraform approval setup
+
+Run **Terraform CI** on `main` with `plan` for a preview or `apply` for a new plan followed by approval. Both run format and validation first. The default `all` still runs checks only. The workflow uses the Terraform defaults and the dev backend in us-east-1. Confirm these match the intended deployment before approving.
+
+1. Under Settings → Environments, configure required reviewers on **infra-dev** and restrict deployments to the `main` branch. Disable administrator bypass and enable prevention of self-review if a second reviewer is available. Configure this before enabling AWS access. An environment name alone does not enforce approval.
+2. Set the repository Actions variable `AWS_TERRAFORM_PLAN_ROLE_ARN`. Give this role infrastructure read access, bucket listing, state read and lock file access (get, put, delete on `dev/terraform.tfstate.tflock`), plus PutObject under `dev/plans/*`. Limit AWS OIDC trust to `repo:yuvanedvin@87174764/Agentic-DevOps@1468949488:ref:refs/heads/main`.
+3. Set `AWS_TERRAFORM_APPLY_ROLE_ARN` on **infra-dev**. Grant the required infrastructure changes, state read/write, bucket listing, lock access and GetObject under `dev/plans/*`. Limit OIDC trust to `repo:yuvanedvin@87174764/Agentic-DevOps@1468949488:environment:infra-dev`. Both roles should require audience `sts.amazonaws.com`.
+4. Keep the state bucket private and encrypted. Configure lifecycle expiration for **only** `dev/plans/` including noncurrent versions, for example after one day. Saved plans can contain sensitive values. Restrict workflow log access appropriately.
+5. For an apply or destroy run, open the run summary and inspect **Generate dev plan** before choosing **Review deployments** → **infra-dev** → **Approve and deploy** or rejecting. No changes skips approval. The job checks the archive checksum and applies the saved plan. Start a fresh run for expired or stale plans.
 
 ### Connect the existing AWS environment
 
@@ -115,8 +134,8 @@ Terraform validation catches configuration errors, such as a reference to a rena
 
    | IAM role | OIDC subject | IAM permissions |
    | --- | --- | --- |
-   | ECR publisher | `repo:yuvanedvin/Agentic-DevOps:ref:refs/heads/main` | `ecr:GetAuthorizationToken` on `*`. On the ECR repository ARN grant `ecr:DescribeRepositories`, `ecr:DescribeImages`, `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, and `ecr:PutImage`. |
-   | EKS deployer | `repo:yuvanedvin/Agentic-DevOps:environment:dev` | `eks:DescribeCluster` on the target cluster ARN. |
+   | ECR publisher | `repo:yuvanedvin@87174764/Agentic-DevOps@1468949488:ref:refs/heads/main` | `ecr:GetAuthorizationToken` on `*`. On the ECR repository ARN grant `ecr:DescribeRepositories`, `ecr:DescribeImages`, `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, and `ecr:PutImage`. |
+   | EKS deployer | `repo:yuvanedvin@87174764/Agentic-DevOps@1468949488:environment:dev` | `eks:DescribeCluster` on the target cluster ARN. |
 
 3. Create the application namespace if needed. Give the deployer an EKS access entry scoped to the application namespace with `AmazonEKSEditPolicy`. The cluster must use `API` or `API_AND_CONFIG_MAP` authentication. Run these commands with administrator credentials, substituting your configured values.
 

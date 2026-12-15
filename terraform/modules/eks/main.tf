@@ -75,6 +75,7 @@ resource "aws_vpc_security_group_egress_rule" "nodes_all" {
 }
 
 resource "aws_eks_cluster" "this" {
+  deletion_protection           = false
   name                          = var.name
   role_arn                      = var.cluster_role_arn
   version                       = var.kubernetes_version

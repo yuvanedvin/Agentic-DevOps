@@ -156,8 +156,9 @@ data "aws_iam_policy_document" "flow_logs" {
 }
 
 resource "aws_iam_role" "flow_logs" {
-  name               = "${var.name}-vpc-flow-logs"
-  assume_role_policy = data.aws_iam_policy_document.flow_logs_assume_role.json
+  force_detach_policies = true
+  name                  = "${var.name}-vpc-flow-logs"
+  assume_role_policy    = data.aws_iam_policy_document.flow_logs_assume_role.json
 }
 
 resource "aws_iam_role_policy" "flow_logs" {
