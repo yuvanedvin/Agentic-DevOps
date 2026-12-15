@@ -34,11 +34,13 @@ jobs:
         working-directory: terraform
     steps:
       - name: Require main for infrastructure access
+        working-directory: .
         if: github.ref != 'refs/heads/main' && (inputs.stage == 'plan' || inputs.stage == 'apply' || inputs.stage == 'destroy')
         run: |
           echo "::error::Select the main branch to plan, apply or destroy."
           exit 1
       - name: Confirm dev teardown
+        working-directory: .
         if: inputs.stage == 'destroy'
         env:
           CONFIRMATION: ${{ inputs.destroy_confirmation }}
