@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       stage:
-        description: "Terraform checks to run"
+        description: "Terraform stage to run"
         type: choice
         required: true
         default: all
@@ -12,6 +12,8 @@ on:
           - all
           - format
           - validate
+          - plan
+          - apply
 
 permissions:
   contents: read
@@ -25,6 +27,11 @@ jobs:
       run:
         working-directory: terraform
     steps:
+      - name: Require main for infrastructure access
+        if: github.ref != 'refs/heads/main' && (inputs.stage == 'plan' || inputs.stage == 'apply')
+        run: |
+          echo "::error::Select the main branch to plan or apply."
+          exit 1
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -33,10 +40,99 @@ jobs:
           terraform_version: '1.10.5'
           terraform_wrapper: false
       - name: Check formatting
-        if: inputs.stage == 'all' || inputs.stage == 'format'
+        if: inputs.stage != 'validate'
         run: terraform fmt -check -recursive
       - name: Validate configuration
-        if: inputs.stage == 'all' || inputs.stage == 'validate'
+        if: inputs.stage != 'format'
         run: |
           terraform init -backend=false -input=false
           terraform validate -no-color
+
+  plan:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && (inputs.stage == 'plan' || inputs.stage == 'apply')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: terraform
+    outputs:
+      digest: ${{ steps.save.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.10.5'
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_TERRAFORM_PLAN_ROLE_ARN }}
+          aws-region: us-east-1
+      - run: terraform init -input=false
+      - name: Generate dev plan
+        id: preview
+        run: |
+          status=0
+          terraform plan -input=false -no-color -lock-timeout=5m -detailed-exitcode -out=tfplan || status=$?
+          case "$status" in
+            0) echo "No infrastructure changes." >> "$GITHUB_STEP_SUMMARY" ;;
+            2) echo "changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+      - name: Summarize resource changes
+        if: steps.preview.outputs.changes == 'true'
+        run: |
+          {
+            echo "### Dev plan for $GITHUB_SHA"
+            echo "Review the full diff in the Generate dev plan step."
+            echo '```'
+            terraform show -json tfplan | jq -r '.resource_changes[]? | select(.change.actions != ["no-op"]) | [.address, (.change.actions | join(" → "))] | @tsv'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save reviewed inputs in private S3 storage
+        id: save
+        if: inputs.stage == 'apply' && steps.preview.outputs.changes == 'true'
+        run: |
+          tar -czf plan.tar.gz tfplan .terraform.lock.hcl
+          digest=$(sha256sum plan.tar.gz | cut -d' ' -f1)
+          aws s3 cp plan.tar.gz "s3://terraform-infra-state-bucket-431684229532/dev/plans/$GITHUB_RUN_ID/$digest.tar.gz" --only-show-errors
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  apply:
+    needs: plan
+    if: github.ref == 'refs/heads/main' && inputs.stage == 'apply' && needs.plan.outputs.digest != ''
+    environment: infra-dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.10.5'
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_TERRAFORM_APPLY_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Verify saved plan and provider lock file
+        env:
+          DIGEST: ${{ needs.plan.outputs.digest }}
+        run: |
+          aws s3 cp "s3://terraform-infra-state-bucket-431684229532/dev/plans/$GITHUB_RUN_ID/$DIGEST.tar.gz" plan.tar.gz --only-show-errors
+          echo "$DIGEST  plan.tar.gz" | sha256sum --check -
+          tar -xzf plan.tar.gz tfplan .terraform.lock.hcl
+      - run: terraform init -input=false -lockfile=readonly
+      - run: terraform apply -input=false -no-color -lock-timeout=5m tfplan
