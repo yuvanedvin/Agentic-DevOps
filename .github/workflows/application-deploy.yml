@@ -112,7 +112,7 @@ jobs:
     name: Deploy to EKS
     if: github.ref == 'refs/heads/main' && inputs.stage == 'deploy'
     needs: publish
-    runs-on: [self-hosted, linux, eks-deploy]
+    runs-on: [self-hosted, Linux, X64, eks-deploy]
     environment: dev
     timeout-minutes: 15
     permissions:
